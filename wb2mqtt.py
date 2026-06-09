@@ -3,6 +3,7 @@ from pymodbus.client import AsyncModbusTcpClient, AsyncModbusSerialClient
 from pymodbus.exceptions import ConnectionException, ModbusIOException
 from dimmers import WB_Dimmer
 from HA_lights import WB_Light
+from counter import WB_MAP6S
 from datetime import datetime
 from gmqtt import Client as MQTTClient
 import uvloop
@@ -54,6 +55,7 @@ STOP = asyncio.Event()
 
 WB_DIMMERS = {}
 WB_LIGHTS = {}
+WB_METERS = {}
 SENSORS = {}
 
 mqtt = MQTTClient("wirenboardlight-"+str(CONFIG['udp_port']))
@@ -138,6 +140,15 @@ async def init_loop(loop):
     transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(), sock=server_socket)
     await mqtt.connect(CONFIG['mqtt_host'])
 
+    # Счётчики (WB-MAP6S и т.п.) — только чтение, работают независимо от DEVICES_ENABLED.
+    # Продовые конфиги без секции "meters" этот блок пропускают.
+    meter_tasks = []
+    for meter_id, mcfg in CONFIG.get('meters', {}).items():
+        WB_METERS[meter_id] = WB_MAP6S(client, mcfg, meter_id, 'englishmile/', mqtt)
+        WB_METERS[meter_id].publish_discovery()
+        meter_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
+        log.info(f"Создали счётчик {meter_id}, адрес {mcfg.get('address')}")
+
     if DEVICES_ENABLED:
         # Создаем сущности физических димеров согласно конфигурационному файлу
         for addr in CONFIG['devices']:
@@ -171,6 +182,12 @@ async def init_loop(loop):
         log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Фаза 0: каркас без устройств, ждём сигнала завершения")
 
     await STOP.wait()
+    # Останавливаем опрос счётчиков до закрытия modbus-клиента, чтобы не словить
+    # исключение в фоновой задаче на полузакрытом соединении
+    for t in meter_tasks:
+        t.cancel()
+    if meter_tasks:
+        await asyncio.gather(*meter_tasks, return_exceptions=True)
     transport.close()
     await mqtt.disconnect()
     client.close()
