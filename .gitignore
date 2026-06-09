@@ -1,0 +1,13 @@
+# Python virtualenv
+bin/
+lib/
+lib64
+share/
+pyvenv.cfg
+
+# Logs
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
