@@ -147,6 +147,8 @@ async def init_loop(loop):
     transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(gw_lock), sock=server_socket)
     await mqtt.connect(CONFIG['mqtt_host'])
 
+    bg_tasks = []   # фоновые задачи (sync_brightness ламп + опрос счётчиков) — отменяем при остановке
+
     # Диммеры и светильники (если заданы в конфиге). Создаём ДО старта опроса
     # счётчиков, чтобы стартовое чтение состояния диммеров прошло первым.
     if CONFIG.get('lights'):
@@ -161,7 +163,7 @@ async def init_loop(loop):
             WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'])
             if WB_LIGHTS[name].state:
                 await WB_LIGHTS[name].on()
-            asyncio.create_task(WB_LIGHTS[name].sync_brightness())
+            bg_tasks.append(asyncio.create_task(WB_LIGHTS[name].sync_brightness()))
             log.info(f"Создали объект светильника имя: {name}, адрес: {CONFIG['lights'][name]['address']}, каналы {CONFIG['lights'][name]['chanels']}")
 
         for name in WB_LIGHTS:
@@ -172,20 +174,19 @@ async def init_loop(loop):
 
     # Счётчики (WB-MAP6S и т.п.) — только чтение, низкий приоритет на общем шлюзе.
     # Конфиги без секции "meters" этот блок пропускают.
-    meter_tasks = []
     for meter_id, mcfg in CONFIG.get('meters', {}).items():
         WB_METERS[meter_id] = WB_MAP6S(client, mcfg, meter_id, 'englishmile/', mqtt, gw_lock)
         WB_METERS[meter_id].publish_discovery()
-        meter_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
+        bg_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
         log.info(f"Создали счётчик {meter_id}, адрес {mcfg.get('address')}")
 
     await STOP.wait()
-    # Останавливаем опрос счётчиков до закрытия modbus-клиента, чтобы не словить
-    # исключение в фоновой задаче на полузакрытом соединении
-    for t in meter_tasks:
+    # Останавливаем фоновые задачи (опрос счётчиков, sync_brightness) до закрытия
+    # modbus-клиента, чтобы не было исключений/«pending task» на полузакрытом соединении
+    for t in bg_tasks:
         t.cancel()
-    if meter_tasks:
-        await asyncio.gather(*meter_tasks, return_exceptions=True)
+    if bg_tasks:
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
     transport.close()
     await mqtt.disconnect()
     client.close()
