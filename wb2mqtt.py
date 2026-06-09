@@ -4,6 +4,7 @@ from pymodbus.exceptions import ConnectionException, ModbusIOException
 from dimmers import WB_Dimmer
 from HA_lights import WB_Light
 from counter import WB_MAP6S
+from gateway_lock import ModbusGatewayLock
 from datetime import datetime
 from gmqtt import Client as MQTTClient
 import uvloop
@@ -13,10 +14,6 @@ from socket import socket, AF_INET, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR
 # Уровень логирования: по умолчанию ERROR (прод), переопределяется env WB_LOG_LEVEL=INFO/DEBUG
 LOG_LEVEL = getattr(logging, os.environ.get('WB_LOG_LEVEL', 'ERROR').upper(), logging.ERROR)
 exit_status = 0
-
-# Фаза 0 миграции: каркас без логики устройств (диммеры/светильники/счётчик).
-# Включается на Фазах 2/4, когда соответствующие модули переведены на pymodbus 3.x.
-DEVICES_ENABLED = False
 
 def createParser ():
     parser = argparse.ArgumentParser()
@@ -134,52 +131,46 @@ async def init_loop(loop):
     connected = await client.connect()
     log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Modbus connect: {connected}")
 
+    # Общая приоритетная блокировка шлюза: диммер (high) вытесняет счётчик (low)
+    gw_lock = ModbusGatewayLock()
+
     server_socket = socket(AF_INET, SOCK_DGRAM)
     server_socket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
     server_socket.bind(('', CONFIG['udp_port']))
     transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(), sock=server_socket)
     await mqtt.connect(CONFIG['mqtt_host'])
 
-    # Счётчики (WB-MAP6S и т.п.) — только чтение, работают независимо от DEVICES_ENABLED.
-    # Продовые конфиги без секции "meters" этот блок пропускают.
-    meter_tasks = []
-    for meter_id, mcfg in CONFIG.get('meters', {}).items():
-        WB_METERS[meter_id] = WB_MAP6S(client, mcfg, meter_id, 'englishmile/', mqtt)
-        WB_METERS[meter_id].publish_discovery()
-        meter_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
-        log.info(f"Создали счётчик {meter_id}, адрес {mcfg.get('address')}")
-
-    if DEVICES_ENABLED:
-        # Создаем сущности физических димеров согласно конфигурационному файлу
+    # Диммеры и светильники (если заданы в конфиге). Создаём ДО старта опроса
+    # счётчиков, чтобы стартовое чтение состояния диммеров прошло первым.
+    if CONFIG.get('lights'):
         for addr in CONFIG['devices']:
-            WB_DIMMERS[int(addr)] = WB_Dimmer(CONFIG['devices'][addr], addr, client)
+            WB_DIMMERS[int(addr)] = WB_Dimmer(CONFIG['devices'][addr], addr, client, gw_lock)
             if await WB_DIMMERS[int(addr)].get_update(wd=5):
                 raise ValueError('Не смогли получить от диммера текущие состояния регистров')
             log.info(f"Создали объект диммера адрес: {addr}, тип: {CONFIG['devices'][addr]}")
 
-        # Создаем логические светильники с нужным количеством каналов диммера
         log.info(f"Диммеры: {WB_DIMMERS}")
         for name in CONFIG['lights']:
-            log.info(f"Имя {name}")
-            log.info(f"Адрес {CONFIG['lights'][name]['address']}")
-            log.info(f"Каналы {CONFIG['lights'][name]['chanels']}")
-            log.info(f"Диммер {WB_DIMMERS[CONFIG['lights'][name]['address']]}")
             WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'])
             if WB_LIGHTS[name].state:
                 await WB_LIGHTS[name].on()
             asyncio.create_task(WB_LIGHTS[name].sync_brightness())
             log.info(f"Создали объект светильника имя: {name}, адрес: {CONFIG['lights'][name]['address']}, каналы {CONFIG['lights'][name]['chanels']}")
-        # Публикуем их для Home Assistant
 
         for name in WB_LIGHTS:
             log.info(f'Подписываемся: {WB_LIGHTS[name].topic}/set')
             mqtt.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
             mqtt.publish(f'homeassistant/light/{name}/config', WB_LIGHTS[name].to_json('init'), retain=True)
-            log.info(f'Опубликовали: {WB_LIGHTS[name].to_json("init")}')
             mqtt.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
-            log.info(f'Опубликовали состояние: {WB_LIGHTS[name].to_json()}')
-    else:
-        log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Фаза 0: каркас без устройств, ждём сигнала завершения")
+
+    # Счётчики (WB-MAP6S и т.п.) — только чтение, низкий приоритет на общем шлюзе.
+    # Конфиги без секции "meters" этот блок пропускают.
+    meter_tasks = []
+    for meter_id, mcfg in CONFIG.get('meters', {}).items():
+        WB_METERS[meter_id] = WB_MAP6S(client, mcfg, meter_id, 'englishmile/', mqtt, gw_lock)
+        WB_METERS[meter_id].publish_discovery()
+        meter_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
+        log.info(f"Создали счётчик {meter_id}, адрес {mcfg.get('address')}")
 
     await STOP.wait()
     # Останавливаем опрос счётчиков до закрытия modbus-клиента, чтобы не словить

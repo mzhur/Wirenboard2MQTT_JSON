@@ -57,9 +57,10 @@ class WB_MAP6S():
     JSON-state по контракту из WB-MAP6S_ENTITIES.md.
     """
 
-    def __init__(self, client, cfg, meter_id, topic_prefix, mqtt):
+    def __init__(self, client, cfg, meter_id, topic_prefix, mqtt, gw_lock):
         self.client = client
         self.mqtt = mqtt
+        self.gw_lock = gw_lock          # общая приоритетная блокировка шлюза (низкий приоритет)
         self.address = int(cfg.get("address"))
         self.meter_id = meter_id
         self.name = cfg.get("name", meter_id)
@@ -120,7 +121,9 @@ class WB_MAP6S():
         self.log.info(f"WB-MAP6S {self.meter_id}: опубликовали discovery для {len(self.sensors)} сенсоров")
 
     async def read_sensor(self, s):
-        rr = await self.client.read_input_registers(s["addr"], count=s["regs"], device_id=self.address)
+        # низкий приоритет: уступаем диммеру на общем шлюзе
+        async with self.gw_lock.low():
+            rr = await self.client.read_input_registers(s["addr"], count=s["regs"], device_id=self.address)
         if rr.isError():
             raise ModbusException(f"isError при чтении {s['key']} @ {s['addr']}")
         return _decode(rr.registers, s["signed"], s["word_order"], s["scale"], s["ndigits"])
