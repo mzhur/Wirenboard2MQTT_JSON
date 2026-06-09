@@ -70,7 +70,7 @@ class WB_Light():
                 else:
                     await asyncio.sleep(0)
             else:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.02)   # быстрее подхватываем UDP-инкремент (ниже задержка записи)
         self.log.info(f"Для светильника {self.unique_id()//10} Завершили синхронизацию")
 
     def unique_id(self):

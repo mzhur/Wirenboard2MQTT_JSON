@@ -90,6 +90,9 @@ def ask_exit(*args):
     STOP.set()
 
 class UDPWorker:
+    def __init__(self, gw_lock):
+        self.gw_lock = gw_lock
+
     def connection_made(self, transport):
         self.transport = transport
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Создали udp server")
@@ -99,6 +102,8 @@ class UDPWorker:
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - UDP server закрыт")
 
     def datagram_received(self, data, addr):
+        # эксклюзив диммера на время UDP-серии: откладываем опрос счётчика
+        self.gw_lock.note_udp()
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - UDP packet from {addr} sensor {data[0]} light {(data[4] << 24) | (data[3] << 16) | (data[2] << 8) | data[1]} increment {int.from_bytes([data[6],data[5]], byteorder='big', signed=True)}")
         id_light = (data[4] << 24) | (data[3] << 16) | (data[2] << 8) | data[1]
         for light in WB_LIGHTS:
@@ -131,13 +136,15 @@ async def init_loop(loop):
     connected = await client.connect()
     log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Modbus connect: {connected}")
 
-    # Общая приоритетная блокировка шлюза: диммер (high) вытесняет счётчик (low)
-    gw_lock = ModbusGatewayLock()
+    # Общая приоритетная блокировка шлюза: диммер (high) вытесняет счётчик (low);
+    # UDP-серия диммирования откладывает опрос счётчика на udp_quiet секунд после
+    # последнего пакета (по умолчанию 1с)
+    gw_lock = ModbusGatewayLock(CONFIG.get('udp_quiet', 1.0))
 
     server_socket = socket(AF_INET, SOCK_DGRAM)
     server_socket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
     server_socket.bind(('', CONFIG['udp_port']))
-    transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(), sock=server_socket)
+    transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(gw_lock), sock=server_socket)
     await mqtt.connect(CONFIG['mqtt_host'])
 
     # Диммеры и светильники (если заданы в конфиге). Создаём ДО старта опроса
