@@ -1,0 +1,17 @@
+# Объединённый сервис: Modbus TCP диммер (slave 60) + счётчик WB-MAP6S (slave 56)
+# на одном шлюзе 192.168.55.197. Python 3.13 / pymodbus 3.x.
+[Unit]
+Description=Wirenboard Modbus TCP bridge + WB-MAP6S meter (python3.13)
+After=network.target
+
+[Service]
+Type=simple
+User=homeassistant
+WorkingDirectory=/home/homeassistant/wbmqtt/
+# WB_LOG_LEVEL=INFO для отладки; по умолчанию ERROR
+ExecStart=/home/homeassistant/wbmqtt/venv/bin/python3 /home/homeassistant/wbmqtt/wb2mqtt.py -c settings.conf
+Restart=always
+RestartSec=200ms
+
+[Install]
+WantedBy=multi-user.target
