@@ -1,6 +1,6 @@
-import asyncio, logging, signal, json, argparse, sys
-from pymodbus.client.asynchronous.tcp import AsyncModbusTCPClient as ModbusClient
-from pymodbus.client.asynchronous import schedulers
+import asyncio, logging, signal, json, argparse, sys, os
+from pymodbus.client import AsyncModbusTcpClient, AsyncModbusSerialClient
+from pymodbus.exceptions import ConnectionException, ModbusIOException
 from dimmers import WB_Dimmer
 from HA_lights import WB_Light
 from datetime import datetime
@@ -9,8 +9,13 @@ import uvloop
 from socket import socket, AF_INET, SOCK_DGRAM, SOL_SOCKET, SO_REUSEADDR
 #read settings from configuration file (json)
 
-LOG_LEVEL = logging.ERROR
+# Уровень логирования: по умолчанию ERROR (прод), переопределяется env WB_LOG_LEVEL=INFO/DEBUG
+LOG_LEVEL = getattr(logging, os.environ.get('WB_LOG_LEVEL', 'ERROR').upper(), logging.ERROR)
 exit_status = 0
+
+# Фаза 0 миграции: каркас без логики устройств (диммеры/светильники/счётчик).
+# Включается на Фазах 2/4, когда соответствующие модули переведены на pymodbus 3.x.
+DEVICES_ENABLED = False
 
 def createParser ():
     parser = argparse.ArgumentParser()
@@ -20,18 +25,15 @@ parser = createParser()
 
 with open(parser.parse_args().config) as f:
         CONFIG = json.load(f)
-if CONFIG.get('serial_port', False):
-    from pymodbus.client.asynchronous.serial import (AsyncModbusSerialClient as ModbusClient)
-elif CONFIG.get('modbus_tcp_server', False):
-    from pymodbus.client.asynchronous.tcp import AsyncModbusTCPClient as ModbusClient
-elif CONFIG.get('mqtt_host') is None:
-    sys.exit("В конфигурационном файле не обнаружен адрес MQTT сервера")
-elif CONFIG.get('udp_server') is None:
-    sys.exit("В конфигурационном файле не обнаружен адрес UDP сервера")
-elif CONFIG.get('udp_port') is None:
-    sys.exit("В конфигурационном файле не обнаружен адрес UDP порта")
-else:
+# Валидация конфигурации (импорт клиентов pymodbus 3.x теперь безусловный, см. выше)
+if not CONFIG.get('serial_port') and not CONFIG.get('modbus_tcp_server'):
     sys.exit("В конфигурационном файле не обнаружен протокол по которому будем общаться с устройствами")
+if CONFIG.get('mqtt_host') is None:
+    sys.exit("В конфигурационном файле не обнаружен адрес MQTT сервера")
+if CONFIG.get('udp_server') is None:
+    sys.exit("В конфигурационном файле не обнаружен адрес UDP сервера")
+if CONFIG.get('udp_port') is None:
+    sys.exit("В конфигурационном файле не обнаружен адрес UDP порта")
 
 
 
@@ -93,6 +95,10 @@ class UDPWorker:
         self.transport = transport
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Создали udp server")
 
+    def connection_lost(self, exc):
+        # uvloop при закрытии транспорта вызывает этот метод; без него — AttributeError в логах
+        log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - UDP server закрыт")
+
     def datagram_received(self, data, addr):
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - UDP packet from {addr} sensor {data[0]} light {(data[4] << 24) | (data[3] << 16) | (data[2] << 8) | data[1]} increment {int.from_bytes([data[6],data[5]], byteorder='big', signed=True)}")
         id_light = (data[4] << 24) | (data[3] << 16) | (data[2] << 8) | data[1]
@@ -104,62 +110,79 @@ class UDPWorker:
            
 
 
-async def init_loop(loop, client):
+def make_client():
+    """Создаёт async modbus-клиент pymodbus 3.x по конфигу.
+    ВАЖНО: вызывать только внутри запущенного event loop — конструктор клиента
+    обращается к asyncio.get_running_loop()."""
+    if CONFIG.get('serial_port'):
+        log.warning('Запускаем соединение по протоколу Modbus RTU')
+        return AsyncModbusSerialClient(CONFIG['serial_port'],
+                                       baudrate=9600, bytesize=8, stopbits=2, parity='N')
+    log.warning('Запускаем соединение по протоколу Modbus TCP')
+    return AsyncModbusTcpClient(CONFIG['modbus_tcp_server'], port=CONFIG.get('modbus_tcp_port', 23))
+
+
+async def init_loop(loop):
+    # Обработчики сигналов регистрируем на УЖЕ запущенном loop (надёжнее под uvloop)
+    loop.add_signal_handler(signal.SIGINT, ask_exit)
+    loop.add_signal_handler(signal.SIGTERM, ask_exit)
+
+    # Modbus-клиент pymodbus 3.x создаётся ВНУТРИ запущенного loop
+    client = make_client()
+    connected = await client.connect()
+    log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Modbus connect: {connected}")
+
     server_socket = socket(AF_INET, SOCK_DGRAM)
     server_socket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
     server_socket.bind(('', CONFIG['udp_port']))
     transport, _ = await loop.create_datagram_endpoint(lambda: UDPWorker(), sock=server_socket)
     await mqtt.connect(CONFIG['mqtt_host'])
 
-    # Создаем сущности физических димеров согласно конфигурационному файлу
-    for addr in CONFIG['devices']:
-        WB_DIMMERS[int(addr)] = WB_Dimmer(CONFIG['devices'][addr], addr, client)
-        if await WB_DIMMERS[int(addr)].get_update(wd=5):
-            raise ValueError('Не смогли получить от диммера текущие состояния регистров')
-        log.info(f"Создали объект диммера адрес: {addr}, тип: {CONFIG['devices'][addr]}")
-        
-    # Создаем логические светильники с нужным количеством каналов диммера
-    log.info(f"Диммеры: {WB_DIMMERS}")
-    for name in CONFIG['lights']:
-        log.info(f"Имя {name}")
-        log.info(f"Адрес {CONFIG['lights'][name]['address']}")
-        log.info(f"Каналы {CONFIG['lights'][name]['chanels']}")
-        log.info(f"Диммер {WB_DIMMERS[CONFIG['lights'][name]['address']]}")
-        WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'])
-        if WB_LIGHTS[name].state:
-            await WB_LIGHTS[name].on()
-        asyncio.create_task(WB_LIGHTS[name].sync_brightness())
-        log.info(f"Создали объект светильника имя: {name}, адрес: {CONFIG['lights'][name]['address']}, каналы {CONFIG['lights'][name]['chanels']}")
-    # Публикуем их для Home Assistant
+    if DEVICES_ENABLED:
+        # Создаем сущности физических димеров согласно конфигурационному файлу
+        for addr in CONFIG['devices']:
+            WB_DIMMERS[int(addr)] = WB_Dimmer(CONFIG['devices'][addr], addr, client)
+            if await WB_DIMMERS[int(addr)].get_update(wd=5):
+                raise ValueError('Не смогли получить от диммера текущие состояния регистров')
+            log.info(f"Создали объект диммера адрес: {addr}, тип: {CONFIG['devices'][addr]}")
 
-    log.info(f'Подключаемся: {CONFIG["mqtt_host"]}')
-    
-    for name in WB_LIGHTS:
-        log.info(f'Подписываемся: {WB_LIGHTS[name].topic}/set')
-        mqtt.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
-        mqtt.publish(f'homeassistant/light/{name}/config', WB_LIGHTS[name].to_json('init'), retain=True)
-        log.info(f'Опубликовали: {WB_LIGHTS[name].to_json("init")}')
-        mqtt.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
-        log.info(f'Опубликовали состояние: {WB_LIGHTS[name].to_json()}')
+        # Создаем логические светильники с нужным количеством каналов диммера
+        log.info(f"Диммеры: {WB_DIMMERS}")
+        for name in CONFIG['lights']:
+            log.info(f"Имя {name}")
+            log.info(f"Адрес {CONFIG['lights'][name]['address']}")
+            log.info(f"Каналы {CONFIG['lights'][name]['chanels']}")
+            log.info(f"Диммер {WB_DIMMERS[CONFIG['lights'][name]['address']]}")
+            WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'])
+            if WB_LIGHTS[name].state:
+                await WB_LIGHTS[name].on()
+            asyncio.create_task(WB_LIGHTS[name].sync_brightness())
+            log.info(f"Создали объект светильника имя: {name}, адрес: {CONFIG['lights'][name]['address']}, каналы {CONFIG['lights'][name]['chanels']}")
+        # Публикуем их для Home Assistant
+
+        for name in WB_LIGHTS:
+            log.info(f'Подписываемся: {WB_LIGHTS[name].topic}/set')
+            mqtt.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
+            mqtt.publish(f'homeassistant/light/{name}/config', WB_LIGHTS[name].to_json('init'), retain=True)
+            log.info(f'Опубликовали: {WB_LIGHTS[name].to_json("init")}')
+            mqtt.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
+            log.info(f'Опубликовали состояние: {WB_LIGHTS[name].to_json()}')
+    else:
+        log.warning(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Фаза 0: каркас без устройств, ждём сигнала завершения")
 
     await STOP.wait()
     transport.close()
     await mqtt.disconnect()
+    client.close()
     server_socket.close()
     if exit_status > 0:
         sys.exit(1)
 
 
 if __name__ == '__main__':
-    loop = asyncio.get_event_loop()
-    loop.add_signal_handler(signal.SIGINT, ask_exit)
-    loop.add_signal_handler(signal.SIGTERM, ask_exit)
-    if CONFIG.get('serial_port', False):
-       log.warning(f'Запускаем соединение по протоколу Modbus RTU')
-       loop, client = ModbusClient(schedulers.ASYNC_IO, port=CONFIG['serial_port'], baudrate=9600, method="rtu", bytesize=8, stopbits=2, parity = 'N')
-    elif CONFIG.get('modbus_tcp_server', False):
-        log.warning(f'Запускаем соединение по протоколу Modbus TCP')
-        loop, client = ModbusClient(schedulers.ASYNC_IO, host=CONFIG['modbus_tcp_server'], port=23, loop=loop)
-    else:
-        sys.exit("В конфигурационном файле не обнаружен протокол по которому будем общаться с устройствами")
-    loop.run_until_complete(init_loop(loop, client,))
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(init_loop(loop))
+    finally:
+        loop.close()
