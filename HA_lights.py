@@ -1,6 +1,4 @@
 import asyncio, json
-from base64 import encode
-from unittest import result
 from binascii import crc32
 from dimmers import WB_Dimmer
 import logging

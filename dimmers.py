@@ -36,7 +36,7 @@ class WB_Dimmer():
                     self.chanels[n] = int(reg)
                 return 0
             except Exception as e:
-                self.log.info(f'Ошибка считывания данных modbus для {self.type} адрес {self.address} : {e}')
+                self.log.warning(f'Ошибка считывания данных modbus для {self.type} адрес {self.address} : {e}')
                 if wd > 0:
                     count = count + 1
                 if (wd - count) < 0:
@@ -71,7 +71,7 @@ class WB_Dimmer():
                 self.log.debug(f'Успешно записали в {self.type} адрес {self.address} значения: {tmp_ch}')
                 return 0
             except Exception as e:
-                self.log.info(f'Ошибка записи данных modbus для {self.type} адрес {self.address} : {e}')
+                self.log.warning(f'Ошибка записи данных modbus для {self.type} адрес {self.address} : {e}')
                 if wd > 0:
                     count = count + 1
                 if (wd - count) < 0:

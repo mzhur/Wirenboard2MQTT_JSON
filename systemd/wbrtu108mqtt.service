@@ -1,0 +1,17 @@
+# Мост Wirenboard Modbus RTU addr 108 (шина /dev/ttyUSB1) на новом коде wbmqtt
+# (python3.13 + pymodbus 3.x). Старый юнит остался в /usr/lib/systemd/system/ (откат).
+[Unit]
+Description=WirenBoard Modbus RTU address 108 Driver (wbmqtt py3.13)
+After=network.target
+
+[Service]
+Type=simple
+User=homeassistant
+WorkingDirectory=/home/homeassistant/wbmqtt/
+# WB_LOG_LEVEL=INFO для отладки; по умолчанию ERROR
+ExecStart=/home/homeassistant/wbmqtt/venv/bin/python3 /home/homeassistant/wbmqtt/wb2mqtt.py -c rtu108.conf
+Restart=always
+RestartSec=200ms
+
+[Install]
+WantedBy=multi-user.target

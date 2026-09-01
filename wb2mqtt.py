@@ -58,6 +58,7 @@ SENSORS = {}
 mqtt = MQTTClient("wirenboardlight-"+str(CONFIG['udp_port']))
 
 async def on_message(client, topic, payload, qos, properties):
+    global exit_status
     log.debug('[RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
                  .format(client._client_id, topic, payload, qos, properties))
     result = 0
