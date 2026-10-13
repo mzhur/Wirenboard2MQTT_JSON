@@ -4,6 +4,7 @@ from pymodbus.exceptions import ConnectionException, ModbusIOException
 from dimmers import WB_Dimmer
 from HA_lights import WB_Light
 from counter import WB_MAP6S
+from msw import WB_MSW
 from gateway_lock import ModbusGatewayLock
 from datetime import datetime
 from gmqtt import Client as MQTTClient
@@ -180,6 +181,13 @@ async def init_loop(loop):
         WB_METERS[meter_id].publish_discovery()
         bg_tasks.append(asyncio.create_task(WB_METERS[meter_id].poll_loop(STOP)))
         log.info(f"Создали счётчик {meter_id}, адрес {mcfg.get('address')}")
+
+    # Датчики WB-MSW (движение/климат) — плейнтекст-топики как у прежнего motion.service,
+    # низкий приоритет на шлюзе. Конфиги без секции "sensors" этот блок пропускают.
+    for sensor_id, scfg in CONFIG.get('sensors', {}).items():
+        SENSORS[sensor_id] = WB_MSW(client, scfg, sensor_id, mqtt, gw_lock)
+        bg_tasks.append(asyncio.create_task(SENSORS[sensor_id].poll_loop(STOP)))
+        log.info(f"Создали датчик {sensor_id}, адрес {scfg.get('address')}")
 
     await STOP.wait()
     # Останавливаем фоновые задачи (опрос счётчиков, sync_brightness) до закрытия
