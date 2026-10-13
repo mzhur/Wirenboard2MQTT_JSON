@@ -53,21 +53,24 @@ class WB_Dimmer():
             if (wd - count) < 0:
                 return 1
             await asyncio.sleep(random.random()/5)
-        tmp_ch = list(self.chanels)     # копия: при ошибке записи self.chanels не портится
-        for ch in chanals:
-            if (self.type == 'WB-MDM3') and (data > 100):
-                tmp_ch[ch] = 100
-            else:
-                tmp_ch[ch] = data
-        self.log.debug(f'Новые значения каналов {tmp_ch}')
         count = 0
         while True:
             try:
                 async with self.gw_lock.high():
+                    # Копию каналов берём ПОД блокировкой, прямо перед записью: пишутся все каналы
+                    # диммера разом, и две одновременные команды на разные каналы (движение включает
+                    # прихожую и холл) иначе затирали друг друга — вторая писала старый 0 в канал первой.
+                    tmp_ch = list(self.chanels)     # копия: при ошибке записи self.chanels не портится
+                    for ch in chanals:
+                        if (self.type == 'WB-MDM3') and (data > 100):
+                            tmp_ch[ch] = 100
+                        else:
+                            tmp_ch[ch] = data
+                    self.log.debug(f'Новые значения каналов {tmp_ch}')
                     result = await self.client.write_registers(0, tmp_ch, device_id=int(self.address))
-                if result.isError():
-                    raise ModbusException(f'isError при записи {self.type} адрес {self.address}')
-                self.chanels = tmp_ch
+                    if result.isError():
+                        raise ModbusException(f'isError при записи {self.type} адрес {self.address}')
+                    self.chanels = tmp_ch
                 self.log.debug(f'Успешно записали в {self.type} адрес {self.address} значения: {tmp_ch}')
                 return 0
             except Exception as e:
