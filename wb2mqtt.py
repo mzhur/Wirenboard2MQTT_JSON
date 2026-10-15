@@ -87,6 +87,20 @@ async def on_message(client, topic, payload, qos, properties):
 mqtt.on_message = on_message
 
 
+def on_connect(client, flags, rc, properties):
+    # gmqtt переподключается сам, но подписки сессии MQTT 5 (без session expiry) брокер
+    # не хранит: после рестарта mosquitto (needrestart, 15.10) команды HA перестали доходить.
+    # Поэтому подписываемся заново на каждом подключении; при первом WB_LIGHTS ещё пуст —
+    # подписка делается в init_loop после создания светильников.
+    for name in WB_LIGHTS:
+        client.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
+        client.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
+    if WB_LIGHTS:
+        log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - MQTT переподключение: подписались заново на {len(WB_LIGHTS)} светильников")
+
+mqtt.on_connect = on_connect
+
+
 def ask_exit(*args):
     log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Start exitin by user request\n")
     STOP.set()
