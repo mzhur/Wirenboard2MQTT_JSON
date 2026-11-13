@@ -4,7 +4,7 @@ from dimmers import WB_Dimmer
 import logging
 
 class WB_Light():
-    def __init__(self, dimmer, chanels, name, topic, frendly_name) -> None:
+    def __init__(self, dimmer, chanels, name, topic, frendly_name, publish=None) -> None:
         if not isinstance(dimmer, WB_Dimmer):
             raise ValueError('The dimmer is not wirebboard dimmer object.')
         if isinstance(chanels, int):
@@ -31,6 +31,24 @@ class WB_Light():
                 self.brightness = chanel_brightness
         self.name = name
         self.frendly_name = frendly_name
+        # Публикация состояния в MQTT (callable(topic, payload), задаётся wb2mqtt). 2026-11-13: вращение выключателя
+        # (UDP → sync_brightness) раньше в MQTT не попадало, HA не знал реальную яркость.
+        self.publish = publish
+        self._pub_task = None
+
+    def publish_state(self):
+        if self.publish:
+            self.publish(f'{self.topic}/state', self.to_json())
+
+    def _schedule_publish(self, delay=0.3):
+        # вращение — серия UDP-пакетов: публикуем одно итоговое значение после delay секунд тишины
+        if self._pub_task and not self._pub_task.done():
+            self._pub_task.cancel()
+
+        async def later():
+            await asyncio.sleep(delay)
+            self.publish_state()
+        self._pub_task = asyncio.create_task(later())
 
     async def on(self):
         self.log.info(f'Включаем светильник {self.name} адрес {self.dimmer.address} : {self.chanels} яркость {self.brightness}')
@@ -65,6 +83,7 @@ class WB_Light():
                 self.brightness_increment = 0
                 if self.state:
                     await self.dimmer.push_data(self.brightness, self.chanels)
+                    self._schedule_publish()
                 else:
                     await asyncio.sleep(0)
             else:

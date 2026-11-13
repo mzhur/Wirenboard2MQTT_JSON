@@ -58,6 +58,12 @@ SENSORS = {}
 
 mqtt = MQTTClient("wirenboardlight-"+str(CONFIG['udp_port']))
 
+
+def publish_state(topic, payload):
+    # Состояние светильников — всегда retained (2026-11-13): раньше после команд публиковалось без retain,
+    # и в брокере оставалось стартовое значение → HA после рестарта получал устаревшее состояние.
+    mqtt.publish(topic, payload, qos=1, retain=True)
+
 async def on_message(client, topic, payload, qos, properties):
     global exit_status
     log.debug('[RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
@@ -78,7 +84,7 @@ async def on_message(client, topic, payload, qos, properties):
                     exit_status = 1
                     log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Многократная ошибка записи в modbus, выходим для перезапуска\n")
                     STOP.set()                
-                mqtt.publish(f'{WB_LIGHTS[light].topic}/state', WB_LIGHTS[light].to_json(),qos=1)
+                WB_LIGHTS[light].publish_state()
             except:
                 log.warning('ERROR JSON DECODE WITH [RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
                  .format(client._client_id, topic, payload, qos, properties))
@@ -176,7 +182,7 @@ async def init_loop(loop):
 
         log.info(f"Диммеры: {WB_DIMMERS}")
         for name in CONFIG['lights']:
-            WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'])
+            WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'], publish=publish_state)
             if WB_LIGHTS[name].state:
                 await WB_LIGHTS[name].on()
             bg_tasks.append(asyncio.create_task(WB_LIGHTS[name].sync_brightness()))
