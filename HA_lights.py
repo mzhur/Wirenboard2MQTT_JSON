@@ -37,6 +37,7 @@ class WB_Light():
         # Порог для нажатия выключателя (конфиг light.switch_full): «выкл» при яркости ниже порога → 255, «вкл» → 255.
         # None — выключатель управляет как раньше (вкл/выкл).
         self.switch_full = None
+        self.switch_full_at = 0.0     # monotonic-время последнего подъёма до 255 по нажатию (защита от двойного нажатия)
         self._pub_task = None
 
     def publish_state(self):

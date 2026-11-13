@@ -1,3 +1,4 @@
+import time
 import asyncio, logging, signal, json, argparse, sys, os
 from pymodbus.client import AsyncModbusTcpClient, AsyncModbusSerialClient
 from pymodbus.exceptions import ConnectionException, ModbusIOException
@@ -77,11 +78,18 @@ async def on_message(client, topic, payload, qos, properties):
                 message = json.loads(str(payload, 'utf-8'))
                 L = WB_LIGHTS[light]
                 if topic.endswith('/set') and L.switch_full is not None and 'state' in message:
+                    # двойное нажатие/дребезг кнопки: «выкл» в течение 0,7 с после нашего подъёма до 255 — игнорируем
+                    # (13.11 дважды: первое нажатие → 255, второе через ~10 мс → выкл)
+                    if message['state'] != 'ON' and time.monotonic() - L.switch_full_at < 0.7:
+                        log.info(f'Выключатель {light}: {message} через <0,7 с после подъёма до 255 — дребезг, игнор')
+                        L.publish_state()
+                        continue
                     # нажатие выключателя: включить → сразу 255; выключить при яркости ниже порога → 255 (без мигания)
                     if (message['state'] == 'ON' and not L.state) or \
                        (message['state'] != 'ON' and L.state and L.brightness < L.switch_full):
                         log.info(f'Выключатель {light}: {message} при {"вкл" if L.state else "выкл"} {L.brightness} → 255')
                         message = {'state': 'ON', 'brightness': L.brightness_scale}
+                        L.switch_full_at = time.monotonic()
                 if ('brightness' in message):
                     result = await WB_LIGHTS[light].set_brightness(message['brightness'])
                 if ('state' in message):
