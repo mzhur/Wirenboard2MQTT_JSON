@@ -34,6 +34,9 @@ class WB_Light():
         # Публикация состояния в MQTT (callable(topic, payload), задаётся wb2mqtt). 2026-11-13: вращение выключателя
         # (UDP → sync_brightness) раньше в MQTT не попадало, HA не знал реальную яркость.
         self.publish = publish
+        # Порог для нажатия выключателя (конфиг light.switch_full): «выкл» при яркости ниже порога → 255, «вкл» → 255.
+        # None — выключатель управляет как раньше (вкл/выкл).
+        self.switch_full = None
         self._pub_task = None
 
     def publish_state(self):
@@ -95,7 +98,7 @@ class WB_Light():
     
     def to_json(self, type='state'):
         if type == 'init':
-            return json.dumps({'~': self.topic, 'object_id': self.name, 'name': self.frendly_name, 'unique_id': self.unique_id(), 'brightness_scale': self.brightness_scale, 'cmd_t': '~/set', 'stat_t': '~/state', 'schema': 'json', 'brightness': True})
+            return json.dumps({'~': self.topic, 'object_id': self.name, 'name': self.frendly_name, 'unique_id': self.unique_id(), 'brightness_scale': self.brightness_scale, 'cmd_t': '~/cmd', 'stat_t': '~/state', 'schema': 'json', 'brightness': True})
         else:
             if self.state:
                 return json.dumps({'brightness': self.brightness, 'state': 'ON'})

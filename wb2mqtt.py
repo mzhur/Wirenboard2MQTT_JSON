@@ -69,10 +69,19 @@ async def on_message(client, topic, payload, qos, properties):
     log.debug('[RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
                  .format(client._client_id, topic, payload, qos, properties))
     result = 0
+    # 2026-11-13: HA шлёт команды в <topic>/cmd (cmd_t в discovery), выключатели LightRotarySensor — в <topic>/set.
+    # Так мост знает источник: формат команд у них одинаковый ({"state":"OFF"}).
     for light in WB_LIGHTS:
-        if topic == f'{WB_LIGHTS[light].topic}/set':
+        if topic in (f'{WB_LIGHTS[light].topic}/set', f'{WB_LIGHTS[light].topic}/cmd'):
             try:
                 message = json.loads(str(payload, 'utf-8'))
+                L = WB_LIGHTS[light]
+                if topic.endswith('/set') and L.switch_full is not None and 'state' in message:
+                    # нажатие выключателя: включить → сразу 255; выключить при яркости ниже порога → 255 (без мигания)
+                    if (message['state'] == 'ON' and not L.state) or \
+                       (message['state'] != 'ON' and L.state and L.brightness < L.switch_full):
+                        log.info(f'Выключатель {light}: {message} при {"вкл" if L.state else "выкл"} {L.brightness} → 255')
+                        message = {'state': 'ON', 'brightness': L.brightness_scale}
                 if ('brightness' in message):
                     result = await WB_LIGHTS[light].set_brightness(message['brightness'])
                 if ('state' in message):
@@ -100,6 +109,7 @@ def on_connect(client, flags, rc, properties):
     # подписка делается в init_loop после создания светильников.
     for name in WB_LIGHTS:
         client.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
+        client.subscribe(WB_LIGHTS[name].topic + '/cmd', qos=2)
         client.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
     if WB_LIGHTS:
         log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - MQTT переподключение: подписались заново на {len(WB_LIGHTS)} светильников")
@@ -183,6 +193,7 @@ async def init_loop(loop):
         log.info(f"Диммеры: {WB_DIMMERS}")
         for name in CONFIG['lights']:
             WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'], publish=publish_state)
+            WB_LIGHTS[name].switch_full = CONFIG['lights'][name].get('switch_full')
             if WB_LIGHTS[name].state:
                 await WB_LIGHTS[name].on()
             bg_tasks.append(asyncio.create_task(WB_LIGHTS[name].sync_brightness()))
@@ -191,6 +202,7 @@ async def init_loop(loop):
         for name in WB_LIGHTS:
             log.info(f'Подписываемся: {WB_LIGHTS[name].topic}/set')
             mqtt.subscribe(WB_LIGHTS[name].topic + '/set', qos=2)
+            mqtt.subscribe(WB_LIGHTS[name].topic + '/cmd', qos=2)
             mqtt.publish(f'homeassistant/light/{name}/config', WB_LIGHTS[name].to_json('init'), retain=True)
             mqtt.publish(f'{WB_LIGHTS[name].topic}/state', WB_LIGHTS[name].to_json(), retain=True)
 
