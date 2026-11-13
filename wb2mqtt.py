@@ -77,31 +77,43 @@ async def on_message(client, topic, payload, qos, properties):
             try:
                 message = json.loads(str(payload, 'utf-8'))
                 L = WB_LIGHTS[light]
-                if topic.endswith('/set') and L.switch_full is not None and 'state' in message:
-                    # двойное нажатие/дребезг кнопки: «выкл» в течение 0,7 с после нашего подъёма до 255 — игнорируем
-                    # (13.11 дважды: первое нажатие → 255, второе через ~10 мс → выкл)
-                    if message['state'] != 'ON' and time.monotonic() - L.switch_full_at < 0.7:
-                        log.info(f'Выключатель {light}: {message} через <0,7 с после подъёма до 255 — дребезг, игнор')
+                rule = L.switch_full is not None or bool(L.switch_full_secs)
+                async with L.cmd_lock:
+                    # Запоздавшая команда HA (шаг нарастания раз в 1 с, ушедший до того, как HA узнал о нажатии)
+                    # не должна перебить нажатие выключателя (13.11: «выкл» совпал с шагом — свет остался гореть).
+                    if rule and topic.endswith('/cmd') and time.monotonic() - L.switch_at < 1.0:
+                        log.info(f'{light}: команда HA {message} < 1 с после нажатия выключателя — игнор')
                         L.publish_state()
                         continue
-                    # нажатие выключателя: включить → сразу 255; выключить при яркости ниже порога → 255 (без мигания)
-                    if (message['state'] == 'ON' and not L.state) or \
-                       (message['state'] != 'ON' and L.state and L.brightness < L.switch_full):
-                        log.info(f'Выключатель {light}: {message} при {"вкл" if L.state else "выкл"} {L.brightness} → 255')
-                        message = {'state': 'ON', 'brightness': L.brightness_scale}
-                        L.switch_full_at = time.monotonic()
-                if ('brightness' in message):
-                    result = await WB_LIGHTS[light].set_brightness(message['brightness'])
-                if ('state' in message):
-                    if message['state'] == 'ON':
-                        result = await WB_LIGHTS[light].on()
-                    else:
-                        result = await WB_LIGHTS[light].off()
-                if result > 0:
-                    exit_status = 1
-                    log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Многократная ошибка записи в modbus, выходим для перезапуска\n")
-                    STOP.set()                
-                WB_LIGHTS[light].publish_state()
+                    if rule and topic.endswith('/set'):
+                        L.switch_at = time.monotonic()
+                    if topic.endswith('/set') and (L.switch_full is not None or L.switch_full_secs) and 'state' in message:
+                        # двойное нажатие/дребезг кнопки: «выкл» в течение 0,7 с после нашего подъёма до 255 — игнорируем
+                        # (13.11 дважды: первое нажатие → 255, второе через ~10 мс → выкл)
+                        if message['state'] != 'ON' and time.monotonic() - L.switch_full_at < 0.7:
+                            log.info(f'Выключатель {light}: {message} через <0,7 с после подъёма до 255 — дребезг, игнор')
+                            L.publish_state()
+                            continue
+                        # нажатие выключателя: включить → сразу 255; выключить при яркости ниже порога → 255 (без мигания)
+                        young = bool(L.switch_full_secs) and time.monotonic() - L.on_at < L.switch_full_secs
+                        dim = L.switch_full is not None and L.brightness < L.switch_full
+                        if (message['state'] == 'ON' and not L.state) or \
+                           (message['state'] != 'ON' and L.state and L.brightness < L.brightness_scale and (young or dim)):
+                            log.info(f'Выключатель {light}: {message} при {"вкл" if L.state else "выкл"} {L.brightness} → 255')
+                            message = {'state': 'ON', 'brightness': L.brightness_scale}
+                            L.switch_full_at = time.monotonic()
+                    if ('brightness' in message):
+                        result = await WB_LIGHTS[light].set_brightness(message['brightness'])
+                    if ('state' in message):
+                        if message['state'] == 'ON':
+                            result = await WB_LIGHTS[light].on()
+                        else:
+                            result = await WB_LIGHTS[light].off()
+                    if result > 0:
+                        exit_status = 1
+                        log.info(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} - Многократная ошибка записи в modbus, выходим для перезапуска\n")
+                        STOP.set()                
+                    WB_LIGHTS[light].publish_state()
             except:
                 log.warning('ERROR JSON DECODE WITH [RECV MSG {}] TOPIC: {} PAYLOAD: {} QOS: {} PROPERTIES: {}'
                  .format(client._client_id, topic, payload, qos, properties))
@@ -202,6 +214,7 @@ async def init_loop(loop):
         for name in CONFIG['lights']:
             WB_LIGHTS[name] = WB_Light(WB_DIMMERS[CONFIG['lights'][name]['address']], CONFIG['lights'][name]['chanels'], name, 'englishmile/light/', CONFIG['lights'][name]['name'], publish=publish_state)
             WB_LIGHTS[name].switch_full = CONFIG['lights'][name].get('switch_full')
+            WB_LIGHTS[name].switch_full_secs = CONFIG['lights'][name].get('switch_full_secs')
             if WB_LIGHTS[name].state:
                 await WB_LIGHTS[name].on()
             bg_tasks.append(asyncio.create_task(WB_LIGHTS[name].sync_brightness()))

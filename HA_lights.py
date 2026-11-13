@@ -1,3 +1,4 @@
+import time
 import asyncio, json
 from binascii import crc32
 from dimmers import WB_Dimmer
@@ -37,6 +38,12 @@ class WB_Light():
         # Порог для нажатия выключателя (конфиг light.switch_full): «выкл» при яркости ниже порога → 255, «вкл» → 255.
         # None — выключатель управляет как раньше (вкл/выкл).
         self.switch_full = None
+        # Правило по времени (конфиг light.switch_full_secs): «выкл» от выключателя в первые N секунд после
+        # включения (и пока яркость ниже максимума) → 255; позже — обычное выключение. 2026-11-13.
+        self.switch_full_secs = None
+        self.on_at = 0.0              # monotonic-время перехода выкл→вкл (0 — неизвестно, например после рестарта моста)
+        self.switch_at = 0.0          # monotonic-время последнего нажатия выключателя (/set) — отсев запоздавших команд HA
+        self.cmd_lock = asyncio.Lock()   # команды одного светильника — строго по очереди
         self.switch_full_at = 0.0     # monotonic-время последнего подъёма до 255 по нажатию (защита от двойного нажатия)
         self._pub_task = None
 
@@ -56,6 +63,8 @@ class WB_Light():
 
     async def on(self):
         self.log.info(f'Включаем светильник {self.name} адрес {self.dimmer.address} : {self.chanels} яркость {self.brightness}')
+        if not self.state:
+            self.on_at = time.monotonic()
         self.state = True
         return await self.dimmer.push_data(self.brightness, self.chanels, wd=50)
             
