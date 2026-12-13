@@ -63,18 +63,20 @@ venv/bin/python wb2mqtt.py -c settings.conf
 
 В Home Assistant настройте интеграцию MQTT с тем же брокером и включите Discovery для автоматического добавления светильников и счётчиков.
 
+`<light_prefix>` и `<sensor_prefix>` обозначают базовые префиксы тем света и счётчиков. Их значения заданы в [wb2mqtt.py](wb2mqtt.py).
+
 | Тема | Назначение |
 | --- | --- |
 | `homeassistant/light/<id>/config` | MQTT Discovery для светильника |
-| `englishmile/light/<id>/cmd` | Команды Home Assistant |
-| `englishmile/light/<id>/set` | Команды настенных выключателей |
-| `englishmile/light/<id>/state` | Состояние и яркость светильника, сохраняются брокером (retained) |
+| `<light_prefix>/<id>/cmd` | Команды Home Assistant |
+| `<light_prefix>/<id>/set` | Команды настенных выключателей |
+| `<light_prefix>/<id>/state` | Состояние и яркость светильника, сохраняются брокером (retained) |
 | `homeassistant/sensor/<id>/config` | MQTT Discovery для показателя счётчика |
-| `englishmile/sensor/<meter_id>/state` | Показания счётчика в JSON, сохраняются брокером (retained) |
+| `<sensor_prefix>/<meter_id>/state` | Показания счётчика в JSON, сохраняются брокером (retained) |
 | `<topic>/motion` | Движение WB-MSW, значение `1` или `0` |
 | `<topic>/Temperature`, `<topic>/Humidity`, `<topic>/Lux` | Показания WB-MSW в JSON |
 
-Чтобы включить светильник `desk` на заданной яркости, отправьте эту команду в `englishmile/light/desk/cmd`.
+Чтобы включить светильник `desk` на заданной яркости, отправьте эту команду в `<light_prefix>/desk/cmd`.
 
 ```json
 {"state": "ON", "brightness": 80}
