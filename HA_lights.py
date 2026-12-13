@@ -1,12 +1,11 @@
+import time
 import asyncio, json
-from base64 import encode
-from unittest import result
 from binascii import crc32
 from dimmers import WB_Dimmer
 import logging
 
 class WB_Light():
-    def __init__(self, dimmer, chanels, name, topic, frendly_name) -> None:
+    def __init__(self, dimmer, chanels, name, topic, frendly_name, publish=None) -> None:
         if not isinstance(dimmer, WB_Dimmer):
             raise ValueError('The dimmer is not wirebboard dimmer object.')
         if isinstance(chanels, int):
@@ -33,9 +32,39 @@ class WB_Light():
                 self.brightness = chanel_brightness
         self.name = name
         self.frendly_name = frendly_name
+        # Публикация состояния в MQTT (callable(topic, payload), задаётся wb2mqtt). 2026-11-13: вращение выключателя
+        # (UDP → sync_brightness) раньше в MQTT не попадало, HA не знал реальную яркость.
+        self.publish = publish
+        # Порог для нажатия выключателя (конфиг light.switch_full): «выкл» при яркости ниже порога → 255, «вкл» → 255.
+        # None — выключатель управляет как раньше (вкл/выкл).
+        self.switch_full = None
+        # Правило по времени (конфиг light.switch_full_secs): «выкл» от выключателя в первые N секунд после
+        # включения (и пока яркость ниже максимума) → 255; позже — обычное выключение. 2026-11-13.
+        self.switch_full_secs = None
+        self.on_at = 0.0              # monotonic-время перехода выкл→вкл (0 — неизвестно, например после рестарта моста)
+        self.switch_at = 0.0          # monotonic-время последнего нажатия выключателя (/set) — отсев запоздавших команд HA
+        self.cmd_lock = asyncio.Lock()   # команды одного светильника — строго по очереди
+        self.switch_full_at = 0.0     # monotonic-время последнего подъёма до 255 по нажатию (защита от двойного нажатия)
+        self._pub_task = None
+
+    def publish_state(self):
+        if self.publish:
+            self.publish(f'{self.topic}/state', self.to_json())
+
+    def _schedule_publish(self, delay=0.3):
+        # вращение — серия UDP-пакетов: публикуем одно итоговое значение после delay секунд тишины
+        if self._pub_task and not self._pub_task.done():
+            self._pub_task.cancel()
+
+        async def later():
+            await asyncio.sleep(delay)
+            self.publish_state()
+        self._pub_task = asyncio.create_task(later())
 
     async def on(self):
         self.log.info(f'Включаем светильник {self.name} адрес {self.dimmer.address} : {self.chanels} яркость {self.brightness}')
+        if not self.state:
+            self.on_at = time.monotonic()
         self.state = True
         return await self.dimmer.push_data(self.brightness, self.chanels, wd=50)
             
@@ -67,10 +96,11 @@ class WB_Light():
                 self.brightness_increment = 0
                 if self.state:
                     await self.dimmer.push_data(self.brightness, self.chanels)
+                    self._schedule_publish()
                 else:
                     await asyncio.sleep(0)
             else:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.02)   # быстрее подхватываем UDP-инкремент (ниже задержка записи)
         self.log.info(f"Для светильника {self.unique_id()//10} Завершили синхронизацию")
 
     def unique_id(self):
@@ -78,7 +108,7 @@ class WB_Light():
     
     def to_json(self, type='state'):
         if type == 'init':
-            return json.dumps({'~': self.topic, 'object_id': self.name, 'name': self.frendly_name, 'unique_id': self.unique_id(), 'brightness_scale': self.brightness_scale, 'cmd_t': '~/set', 'stat_t': '~/state', 'schema': 'json', 'brightness': True})
+            return json.dumps({'~': self.topic, 'object_id': self.name, 'name': self.frendly_name, 'unique_id': self.unique_id(), 'brightness_scale': self.brightness_scale, 'cmd_t': '~/cmd', 'stat_t': '~/state', 'schema': 'json', 'brightness': True})
         else:
             if self.state:
                 return json.dumps({'brightness': self.brightness, 'state': 'ON'})
